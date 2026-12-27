@@ -47,7 +47,7 @@ static Patch g_patches[MAX_PATCHES];
 static Part g_parts[MAX_PARTS];
 static int g_patch_count, g_count;
 static uint64_t g_first = UINT64_MAX, g_last;
-static ReadFn g_read;
+static ReadFn g_read, g_prev_exe, g_prev_kb;
 static FILE *g_log;
 static CRITICAL_SECTION g_lock;
 static volatile LONG g_unsigned_ok, g_pending;
@@ -138,11 +138,13 @@ static void swap(HANDLE file, uint8_t *buffer, uint64_t at, uint64_t got) {
     }
 }
 
-static NTSTATUS NTAPI read_hook(HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, PVOID ctx, PIO_STATUS_BLOCK io,
-                                PVOID buffer, ULONG length, PLARGE_INTEGER offset, PULONG key) {
+static NTSTATUS NTAPI read_hook_next(ReadFn next, HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, PVOID ctx,
+                                     PIO_STATUS_BLOCK io, PVOID buffer, ULONG length, PLARGE_INTEGER offset,
+                                     PULONG key) {
     /* copied before the call: the caller may reuse it. Without one, the file's own position is used */
     int64_t at = offset ? offset->QuadPart : -1;
-    NTSTATUS status = g_read(file, event, apc, ctx, io, buffer, length, offset, key);
+    ReadFn fn = next ? next : g_read;
+    NTSTATUS status = fn(file, event, apc, ctx, io, buffer, length, offset, key);
     if (status == 0x103 && at >= 0 && (uint64_t)at < g_last && (uint64_t)at + length > g_first) {
         LARGE_INTEGER size; /* still under way: its bytes cannot be swapped here */
         DWORD error = GetLastError();
@@ -162,6 +164,16 @@ static NTSTATUS NTAPI read_hook(HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, 
     if (at >= 0 && (uint64_t)at < g_last && (uint64_t)at + got > g_first) swap(file, buffer, (uint64_t)at, got);
     SetLastError(error);
     return status;
+}
+
+static NTSTATUS NTAPI read_hook_exe(HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, PVOID ctx, PIO_STATUS_BLOCK io,
+                                    PVOID buffer, ULONG length, PLARGE_INTEGER offset, PULONG key) {
+    return read_hook_next(g_prev_exe, file, event, apc, ctx, io, buffer, length, offset, key);
+}
+
+static NTSTATUS NTAPI read_hook_kb(HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, PVOID ctx, PIO_STATUS_BLOCK io,
+                                   PVOID buffer, ULONG length, PLARGE_INTEGER offset, PULONG key) {
+    return read_hook_next(g_prev_kb, file, event, apc, ctx, io, buffer, length, offset, key);
 }
 
 /* ---- the patch files ---- */
@@ -580,8 +592,8 @@ static void game_already_there(void) {
 
 /* ---- startup ---- */
 
-/* Puts read_hook in `module`'s import table in place of ntdll's NtReadFile. */
-static int watch_reads(HMODULE module) {
+/* Puts `hook` in `module`'s import table in place of ntdll's NtReadFile, saving the previous slot value. */
+static int watch_reads(HMODULE module, ReadFn hook, ReadFn *prev_out) {
     uint8_t *base = (uint8_t *)module;
     if (!base) return 0;
     IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
@@ -597,9 +609,12 @@ static int watch_reads(HMODULE module) {
             if (strcmp((char *)by->Name, "NtReadFile") != 0) continue;
             DWORD old;
             void **slot = (void **)&slots->u1.Function;
+            if (*slot == (void *)hook) return 1;
             if (!VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &old)) return 0;
-            InterlockedExchangePointer(slot, (void *)read_hook);
+            if (prev_out && *slot) *prev_out = (ReadFn)*slot;
+            void *prev = InterlockedExchangePointer(slot, (void *)hook);
             VirtualProtect(slot, sizeof *slot, old, &old);
+            if (prev_out && prev && prev != (void *)hook) *prev_out = (ReadFn)prev;
             return 1;
         }
     }
@@ -685,9 +700,12 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
     }
     g_read = (ReadFn)(void *)GetProcAddress(ntdll, "NtReadFile");
     if (!g_read) return TRUE;
-    int streamed = watch_reads(GetModuleHandleW(NULL)), tables = watch_reads(GetModuleHandleW(L"kernelbase.dll"));
+    int streamed = watch_reads(GetModuleHandleW(NULL), read_hook_exe, &g_prev_exe);
+    int tables = watch_reads(GetModuleHandleW(L"kernelbase.dll"), read_hook_kb, &g_prev_kb);
     /* should the graphics card stop, Larp then writes in logs\play.log the command it stopped at; nothing else changes */
     SetEnvironmentVariableW(L"LARP_D3D12_DRED", L"1");
-    say("ready (streamed reads: %s, table reads: %s)", streamed ? "yes" : "NO", tables ? "yes" : "NO");
+    say("ready (streamed reads: %s, table reads: %s)",
+        streamed ? (g_prev_exe && g_prev_exe != g_read ? "yes (chained)" : "yes") : "NO",
+        tables ? (g_prev_kb && g_prev_kb != g_read ? "yes (chained)" : "yes") : "NO");
     return TRUE;
 }

@@ -1,11 +1,13 @@
 //! s21build: builds, for s21carloader, the patches that add the enabled cars to the game (in memory only: the game's
 //! files are only read).
 //!
-//! s21build [--force] [--cars a,b,..] [--out <dir>] <mods folder> [<game folder>]
+//! s21build [--force] [--cars a,b,..] [--out <dir>] [--base <dir>]... <mods folder> [<game folder>]
 //!
 //! A car is a folder `<mods>\<name>\` holding `s21car.json` (its grafts, its register fragment, its own patches);
 //! it is enabled while `<mods>\<name>.dll` is there (the launcher renames a switched-off mod to .disabled).
 //! `<mods>\s21carloader\shared\shared.json` (optional): grafts given whatever cars are enabled.
+//! `--base <dir>` (repeatable): folder of existing `*.carpatch` files (e.g. another engine's cache) to read the
+//! game's archives through so the built car list, merged register, shared lists and TOCs layer on top of them.
 //! A car's files carry none of the game's own bytes where they can be rebuilt from it: S21DIFF1 (a game entry with
 //! changes), S21PTCH1 (a patch whose original bytes are read from the player's game), list parts.
 //! The car list and the merged register are built from the game's own, with the enabled cars added.
@@ -16,7 +18,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use vicerpf_core::{exe::Exe, rpf::{Archive, Source}, write::{graft, needs, Graft}};
+use std::sync::Arc;
+use vicerpf_core::{exe::Exe, rpf::{Archive, FileSource, Source}, write::{graft, needs, Graft, Placed}};
 
 mod reg;
 mod vc;
@@ -105,30 +108,166 @@ fn log(f: &mut Option<std::fs::File>, s: &str) {
     if let Some(f) = f { let _ = writeln!(f, "{s}"); }
 }
 
-/// what the build depends on, as a hash: the cars, their files, the shared files, the game's program
-fn signature(cars: &[Car], shared: &Path, game: &Path) -> Result<String> {
-    let mut s = format!("{VERSION}\n");
-    let mut add = |p: &Path| -> Result<()> {
+/// what the build depends on, as a hash: the cars, their files, the shared files, any base patches, the game's program
+fn signature(cars: &[Car], shared: &Path, bases: &[PathBuf], game: &Path) -> Result<String> {
+    fn add_meta(s: &mut String, p: &Path) -> Result<()> {
         let m = std::fs::metadata(p)?;
         let t = m.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs();
-        s += &format!("{} {} {}\n", p.display(), m.len(), t);
+        *s += &format!("{} {} {}\n", p.display(), m.len(), t);
         Ok(())
-    };
-    add(&game.join("game_scarlett_master.exe"))?;
-    add(&game.join(PACKS))?;
+    }
+    let mut s = format!("{VERSION}\n");
+    add_meta(&mut s, &game.join("game_scarlett_master.exe"))?;
+    add_meta(&mut s, &game.join(PACKS))?;
     let mut dirs: Vec<PathBuf> = cars.iter().map(|c| c.dir.clone()).collect();
     if !cars.is_empty() && shared.is_dir() { dirs.push(shared.to_path_buf()); }
     for d in dirs {
         let mut f: Vec<PathBuf> = std::fs::read_dir(&d)?.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_file()).collect();
         f.sort();
-        for p in f { add(&p)?; }
+        for p in f { add_meta(&mut s, &p)?; }
+    }
+    for b in bases {
+        s += &format!("base {}\n", b.display());
+        let mut f: Vec<PathBuf> = std::fs::read_dir(b)
+            .with_context(|| format!("reading base folder {}", b.display()))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("carpatch")))
+            .collect();
+        f.sort();
+        for p in f { add_meta(&mut s, &p)?; }
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.bytes() { h ^= b as u64; h = h.wrapping_mul(0x100_0000_01b3); }
     Ok(format!("{h:016x}"))
 }
 
-fn specs(exe: &Exe, game: &Path, dir: &Path, list: &Value, into: &mut BTreeMap<String, BTreeMap<u64, Vec<Spec>>>) -> Result<()> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BasePart {
+    offset: u64,
+    old_length: u64,
+    starts: Vec<u64>,
+    new_bytes: Vec<u8>,
+}
+
+impl BasePart {
+    fn starts_at(&self, at: u64) -> bool {
+        (self.old_length > 16 && at > self.offset && at < self.offset.saturating_add(self.old_length))
+            || self.starts.contains(&at)
+    }
+}
+
+type BaseIndex = BTreeMap<u64, Vec<BasePart>>;
+
+struct BaseSource {
+    disk: Arc<dyn Source>,
+    parts: Vec<BasePart>,
+}
+
+impl Source for BaseSource {
+    fn read_at(&self, off: u64, len: usize) -> Result<Vec<u8>> {
+        let mut b = self.disk.read_at(off, len)?;
+        let end = off.saturating_add(b.len() as u64);
+        for p in &self.parts {
+            let new_end = p.offset.saturating_add(p.new_bytes.len() as u64);
+            let from = off.max(p.offset);
+            let to = end.min(new_end);
+            if from >= to || (!p.starts.is_empty() && !p.starts_at(off)) {
+                continue;
+            }
+            let dst = (from - off) as usize;
+            let src = (from - p.offset) as usize;
+            let n = (to - from) as usize;
+            b[dst..dst + n].copy_from_slice(&p.new_bytes[src..src + n]);
+        }
+        Ok(b)
+    }
+}
+
+fn parse_carpatch(data: &[u8]) -> Result<(u64, Vec<BasePart>)> {
+    ensure!(data.len() >= 32, "carpatch too short");
+    ensure!(&data[..8] == b"CARPATCH", "not a CARPATCH file");
+    let version = r32(data, 8)?;
+    ensure!(version == 2, "unsupported CARPATCH version {version}");
+    let flags = r32(data, 12)?;
+    ensure!(flags & !1 == 0, "unsupported CARPATCH flags {flags:#x}");
+    let count = r32(data, 16)? as usize;
+    ensure!(count > 0, "carpatch has no parts");
+    let archive_size = r64(data, 24)?;
+    let mut at = 32usize;
+    let mut parts = Vec::with_capacity(count);
+    for _ in 0..count {
+        ensure!(data.len() - at >= 32, "carpatch part header cut short");
+        let offset = r64(data, at)?;
+        let old_length = r64(data, at + 8)?;
+        let new_length = r64(data, at + 16)?;
+        let start_count = r32(data, at + 24)? as usize;
+        at += 32;
+        let longest = old_length.max(new_length);
+        ensure!(
+            old_length > 0
+                && new_length > 0
+                && offset <= archive_size
+                && longest <= archive_size - offset
+                && (start_count > 0 || old_length == new_length)
+                && start_count <= 4096,
+            "invalid CARPATCH part bounds"
+        );
+        let starts_bytes = start_count.checked_mul(8).context("carpatch starts overflow")?;
+        let old_len = usize::try_from(old_length).context("carpatch old_length overflow")?;
+        let new_len = usize::try_from(new_length).context("carpatch new_length overflow")?;
+        let total = starts_bytes
+            .checked_add(old_len)
+            .and_then(|v| v.checked_add(new_len))
+            .context("carpatch part size overflow")?;
+        ensure!(data.len() - at >= total, "carpatch part payload cut short");
+        let mut starts = Vec::with_capacity(start_count);
+        for i in 0..start_count {
+            starts.push(r64(data, at + i * 8)?);
+        }
+        at += starts_bytes + old_len;
+        let new_bytes = data[at..at + new_len].to_vec();
+        at += new_len;
+        parts.push(BasePart { offset, old_length, starts, new_bytes });
+    }
+    ensure!(at == data.len(), "carpatch has trailing bytes");
+    Ok((archive_size, parts))
+}
+
+fn load_bases(dirs: &[PathBuf]) -> Result<BaseIndex> {
+    let mut by_size: BaseIndex = BTreeMap::new();
+    for dir in dirs {
+        ensure!(dir.is_dir(), "base folder {} does not exist", dir.display());
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .with_context(|| format!("reading base folder {}", dir.display()))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("carpatch")))
+            .collect();
+        files.sort();
+        for p in files {
+            let raw = std::fs::read(&p).with_context(|| format!("reading base patch {}", p.display()))?;
+            let (archive_size, parts) = parse_carpatch(&raw).with_context(|| format!("parsing base patch {}", p.display()))?;
+            by_size.entry(archive_size).or_default().extend(parts);
+        }
+    }
+    Ok(by_size)
+}
+
+fn open_with_base(exe: &Exe, game: &Path, file: &str, bases: &BaseIndex) -> Result<(Archive, Arc<dyn Source>)> {
+    let path = game.join(file);
+    let len = std::fs::metadata(&path).with_context(|| format!("opening {}", path.display()))?.len();
+    let label = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let disk: Arc<dyn Source> = Arc::new(FileSource(path.clone()));
+    let src: Arc<dyn Source> = match bases.get(&len) {
+        Some(parts) if !parts.is_empty() => Arc::new(BaseSource { disk: disk.clone(), parts: parts.clone() }),
+        _ => disk.clone(),
+    };
+    let ar = Archive::open_source(exe, src, &path, 0, len, label)?;
+    Ok((ar, disk))
+}
+
+fn specs(exe: &Exe, game: &Path, dir: &Path, list: &Value, bases: &BaseIndex, into: &mut BTreeMap<String, BTreeMap<u64, Vec<Spec>>>) -> Result<()> {
     for g in list.as_array().context("grafts")? {
         let file = g["file"].as_str().context("file")?.to_string();
         let arch = if g["archive"].is_null() { 0 } else { hex(&g["archive"])? };
@@ -140,7 +279,7 @@ fn specs(exe: &Exe, game: &Path, dir: &Path, list: &Value, into: &mut BTreeMap<S
             // the game entry it changes: "from" (and "from_archive") when it is not the one it is made like
             let l = if g["from"].is_null() { like.context("a change file without the entry it changes")? } else { hex(&g["from"])? };
             let a = if g["from_archive"].is_null() { arch } else { hex(&g["from_archive"])? };
-            bytes = diff_apply(&bytes, &get(exe, game, &file, a, l)?).with_context(|| format!("{path}"))?;
+            bytes = diff_apply(&bytes, &get(exe, game, &file, a, l, bases)?).with_context(|| format!("{path}"))?;
         }
         let needs = match g["needs"].as_array() { Some(l) => l.iter().map(hex).collect::<Result<_>>()?, None => Vec::new() };
         let s = Spec { name: hex(&g["name"])?, ty: g["ty"].as_u64().map(|v| v as u8), like, h32: g["h32"].as_u64().map(|v| v as u32), virt: g["virt"].as_u64().unwrap_or(0), bytes, needs };
@@ -166,13 +305,43 @@ impl Source for Seen {
     }
 }
 
+fn build_parts(disk: &dyn Source, base: u64, toc_size: usize, table: Vec<u8>, placed: Vec<Placed>) -> Result<Vec<Part>> {
+    // old_bytes must come from raw disk because s21carloader's holds_original checks ntdll!NtReadFile directly
+    let old = disk.read_at(base, toc_size)?;
+    let mut mine = vec![(base, vec![base, base + 0x40], old, table)];
+    for q in placed {
+        let o = base + q.offset;
+        let old = disk.read_at(o, if q.old == 0 { 16 } else { q.old as usize })?;
+        mine.push((o, q.starts.iter().map(|s| base + s).collect(), old, q.bytes));
+    }
+    Ok(mine)
+}
+
+fn encode_carpatch(size: u64, parts: &[Part]) -> Vec<u8> {
+    let mut f: Vec<u8> = b"CARPATCH".to_vec();
+    for v in [2u32, 1, parts.len() as u32, 0] { f.extend(v.to_le_bytes()) }
+    f.extend(size.to_le_bytes());
+    for (o, s, old, new) in parts {
+        for v in [*o, old.len() as u64, new.len() as u64] { f.extend(v.to_le_bytes()) }
+        f.extend((s.len() as u32).to_le_bytes());
+        f.extend(0u32.to_le_bytes());
+        for v in s { f.extend(v.to_le_bytes()) }
+        f.extend(old);
+        f.extend(new);
+    }
+    f
+}
+
 /// the .carpatch adding `archives`' grafts to `file` (as addon.exe does, read back the way the game reads)
-fn patch(exe: &Exe, game: &Path, file: &str, archives: &BTreeMap<u64, Vec<Spec>>) -> Result<Vec<u8>> {
-    let path = game.join(file);
-    let outer = Archive::open(exe, &path)?;
+fn patch(exe: &Exe, game: &Path, file: &str, archives: &BTreeMap<u64, Vec<Spec>>, bases: &BaseIndex) -> Result<Vec<u8>> {
+    let (outer, disk) = open_with_base(exe, game, file, bases)?;
     let mut parts: Vec<Part> = Vec::new();
     for (&h, list) in archives {
-        let ar = if h == 0 { Archive::open(exe, &path)? } else { outer.nested(exe, outer.entries.iter().find(|e| e.name == h).with_context(|| format!("{file}: no archive {h:016x}"))?, "n")? };
+        let ar = if h == 0 {
+            Archive::open_source(exe, outer.src.clone(), &outer.path, 0, outer.len, outer.label.clone())?
+        } else {
+            outer.nested(exe, outer.entries.iter().find(|e| e.name == h).with_context(|| format!("{file}: no archive {h:016x}"))?, "n")?
+        };
         let mut want = std::collections::HashMap::new();
         let mut asked: std::collections::HashMap<u64, (u64, Vec<u64>)> = Default::default();
         let mut likes: std::collections::HashMap<u64, u64> = Default::default();
@@ -184,14 +353,8 @@ fn patch(exe: &Exe, game: &Path, file: &str, archives: &BTreeMap<u64, Vec<Spec>>
             g.push(Graft { name: x.name, ty: x.ty, like: x.like, hash32: x.h32, virt: x.virt, bytes: x.bytes.clone(), needs: x.needs.clone() });
         }
         let (table, placed) = graft(exe, &ar, g)?;
-        let old = ar.src.read_at(ar.base, ar.header.toc_size() as usize)?;
-        let mut mine: Vec<Part> = vec![(ar.base, vec![ar.base, ar.base + 0x40], old, table)];
-        for q in placed {
-            let o = ar.base + q.offset;
-            let old = ar.src.read_at(o, if q.old == 0 { 16 } else { q.old as usize })?;
-            mine.push((o, q.starts.iter().map(|s| ar.base + s).collect(), old, q.bytes));
-        }
-        let seen = Archive::open_source(exe, std::sync::Arc::new(Seen { src: ar.src.clone(), parts: mine.iter().map(|p| (p.0, p.1.clone(), vec![], p.3.clone())).collect() }), &path, ar.base, ar.len, "seen".into())?;
+        let mine = build_parts(disk.as_ref(), ar.base, ar.header.toc_size() as usize, table, placed)?;
+        let seen = Archive::open_source(exe, std::sync::Arc::new(Seen { src: ar.src.clone(), parts: mine.iter().map(|p| (p.0, p.1.clone(), vec![], p.3.clone())).collect() }), &outer.path, ar.base, ar.len, "seen".into())?;
         for e in &seen.entries {
             match want.remove(&(e.name, e.ty)) {
                 Some(w) => ensure!(seen.read(exe, e)? == w, "{:016x} comes back different", e.name),
@@ -216,32 +379,19 @@ fn patch(exe: &Exe, game: &Path, file: &str, archives: &BTreeMap<u64, Vec<Spec>>
         }
         parts.extend(mine);
     }
-    let size = std::fs::metadata(&path)?.len();
-    let mut f: Vec<u8> = b"CARPATCH".to_vec();
-    for v in [2u32, 1, parts.len() as u32, 0] { f.extend(v.to_le_bytes()) }
-    f.extend(size.to_le_bytes());
-    for (o, s, old, new) in &parts {
-        for v in [*o, old.len() as u64, new.len() as u64] { f.extend(v.to_le_bytes()) }
-        f.extend((s.len() as u32).to_le_bytes());
-        f.extend(0u32.to_le_bytes());
-        for v in s { f.extend(v.to_le_bytes()) }
-        f.extend(old);
-        f.extend(new);
-    }
-    Ok(f)
+    Ok(encode_carpatch(outer.len, &parts))
 }
 
-fn stock(exe: &Exe, game: &Path, name: u64) -> Result<Vec<u8>> {
-    let outer = Archive::open(exe, &game.join(PACKS))?;
+fn stock(exe: &Exe, game: &Path, name: u64, bases: &BaseIndex) -> Result<Vec<u8>> {
+    let (outer, _) = open_with_base(exe, game, PACKS, bases)?;
     let ar = outer.nested(exe, outer.entries.iter().find(|e| e.name == SHEETS).context("no sheets archive")?, "n")?;
     let e = ar.entries.iter().find(|e| e.name == name && e.ty == Some(11)).with_context(|| format!("no entry {name:016x}"))?;
     ar.read(exe, e)
 }
 
 /// entry `name` (11 = file type first, else any) of `file` (nested archive `arch`, or the file itself when 0)
-fn get(exe: &Exe, game: &Path, file: &str, arch: u64, name: u64) -> Result<Vec<u8>> {
-    let path = game.join(file);
-    let outer = Archive::open(exe, &path)?;
+fn get(exe: &Exe, game: &Path, file: &str, arch: u64, name: u64, bases: &BaseIndex) -> Result<Vec<u8>> {
+    let (outer, _) = open_with_base(exe, game, file, bases)?;
     let ar = if arch == 0 { outer } else { outer.nested(exe, outer.entries.iter().find(|e| e.name == arch).with_context(|| format!("{file}: no archive {arch:016x}"))?, "n")? };
     let mut l: Vec<_> = ar.entries.iter().filter(|e| e.name == name).collect();
     l.sort_by_key(|e| e.ty != Some(11));
@@ -327,7 +477,7 @@ fn run() -> Result<()> {
     if a.first().map(|s| s.as_str()) == Some("--get") {
         let game = PathBuf::from(&a[1]);
         let exe = Exe::load(&game.join("game_scarlett_master.exe"))?;
-        let e = get(&exe, &game, &a[2], u64::from_str_radix(&a[3], 16)?, u64::from_str_radix(&a[4], 16)?)?;
+        let e = get(&exe, &game, &a[2], u64::from_str_radix(&a[3], 16)?, u64::from_str_radix(&a[4], 16)?, &BaseIndex::new())?;
         std::fs::write(&a[5], e)?;
         return Ok(())
     }
@@ -335,16 +485,17 @@ fn run() -> Result<()> {
         std::fs::write(&a[1], vc::merge(&std::fs::read(&a[2])?, &a[3..])?)?;
         return Ok(())
     }
-    let (mut force, mut only, mut out_dir) = (false, None::<Vec<String>>, None::<PathBuf>);
+    let (mut force, mut only, mut out_dir, mut base_dirs) = (false, None::<Vec<String>>, None::<PathBuf>, Vec::<PathBuf>::new());
     while let Some(x) = a.first().cloned() {
         match x.as_str() {
             "--force" => { force = true; a.remove(0); }
             "--cars" => { a.remove(0); only = Some(a.remove(0).split(',').filter(|s| !s.is_empty()).map(String::from).collect()); }
             "--out" => { a.remove(0); out_dir = Some(PathBuf::from(a.remove(0))); }
+            "--base" => { a.remove(0); ensure!(!a.is_empty(), "--base requires a folder"); base_dirs.push(PathBuf::from(a.remove(0))); }
             _ => break,
         }
     }
-    let mods = PathBuf::from(a.first().context("usage: s21build [--force] [--cars a,b] [--out dir] <mods folder> [<game folder>]")?);
+    let mods = PathBuf::from(a.first().context("usage: s21build [--force] [--cars a,b] [--out dir] [--base dir] <mods folder> [<game folder>]")?);
     let game = match a.get(1) { Some(g) => PathBuf::from(g), None => find_game(&mods)? };
     let home = mods.join("s21carloader");
     let cache = out_dir.unwrap_or_else(|| home.join("cache"));
@@ -361,7 +512,7 @@ fn run() -> Result<()> {
         if on { cars.push(Car { name, dir, json }); }
     }
     cars.sort_by(|x, y| x.name.cmp(&y.name));
-    let sig = signature(&cars, &shared_dir, &game)?;
+    let sig = signature(&cars, &shared_dir, &base_dirs, &game)?;
     let state = cache.join("state.txt");
     if !force && std::fs::read_to_string(&state).ok().as_deref().and_then(|s| s.lines().next()) == Some(sig.as_str()) {
         println!("up to date ({} cars)", cars.len());
@@ -374,16 +525,20 @@ fn run() -> Result<()> {
     let t0 = std::time::Instant::now();
     log(&mut lf, &format!("{VERSION}: game {}, cars: {}", game.display(), cars.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")));
     if !cars.is_empty() {
+        let bases = load_bases(&base_dirs)?;
+        if !base_dirs.is_empty() {
+            log(&mut lf, &format!("base: {} folder(s), {} archive(s), {} part(s)", base_dirs.len(), bases.len(), bases.values().map(|v| v.len()).sum::<usize>()));
+        }
         let exe = Exe::load(&game.join("game_scarlett_master.exe"))?;
         let mut files: BTreeMap<String, BTreeMap<u64, Vec<Spec>>> = BTreeMap::new();
         if shared_dir.join("shared.json").is_file() {
-            specs(&exe, &game, &shared_dir, &serde_json::from_slice::<Value>(&std::fs::read(shared_dir.join("shared.json"))?)?["grafts"], &mut files)?;
+            specs(&exe, &game, &shared_dir, &serde_json::from_slice::<Value>(&std::fs::read(shared_dir.join("shared.json"))?)?["grafts"], &bases, &mut files)?;
         }
         let mut frags = Vec::new();
         let mut names = Vec::new();
         let mut parts: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
         for c in &cars {
-            specs(&exe, &game, &c.dir, &c.json["grafts"], &mut files).with_context(|| format!("car {}", c.name))?;
+            specs(&exe, &game, &c.dir, &c.json["grafts"], &bases, &mut files).with_context(|| format!("car {}", c.name))?;
             let r = c.json["register"].as_str().context("register")?;
             frags.push(std::fs::read(c.dir.join(r)).with_context(|| format!("car {}: {r}", c.name))?);
             for x in c.json["parts"].as_array().map(|v| v.as_slice()).unwrap_or(&[]) {
@@ -404,10 +559,10 @@ fn run() -> Result<()> {
                 std::fs::write(tmp.join(format!("{}__{p}", c.name)), b)?;
             }
         }
-        let m0 = stock(&exe, &game, MERGED)?;
+        let m0 = stock(&exe, &game, MERGED, &bases)?;
         let merged = reg::merge(&m0, &frags)?;
         log(&mut lf, &format!("register: {} records -> {}, {} bytes", reg::count(&m0)?, reg::count(&merged)?, merged.len()));
-        let v0 = stock(&exe, &game, CONTENT)?;
+        let v0 = stock(&exe, &game, CONTENT, &bases)?;
         let content = vc::merge(&v0, &names)?;
         let listed = vc::names(&content)?;
         ensure!(names.iter().all(|n| listed.contains(n)), "the car list does not name every car");
@@ -420,7 +575,7 @@ fn run() -> Result<()> {
         // the other lists every car is in: the game's own (or the shared base) with the enabled cars' parts
         for (kind, file, arch, name, ty, resource) in SHARED {
             let Some(l) = parts.get(*kind) else { continue };
-            let game_own = get(&exe, &game, file, *arch, *name)?;
+            let game_own = get(&exe, &game, file, *arch, *name, &bases)?;
             // the tints: the game's own without the lines' indentation (room for the cars in the same size)
             let base = if *kind == "tints" { game_own.split(|b| *b == b'\n').map(|l| { let k = l.iter().position(|c| *c != b' ' && *c != b'\t').unwrap_or(l.len()); &l[k..] }).collect::<Vec<_>>().join(&b'\n') } else { game_own.clone() };
             let out = match *kind {
@@ -440,7 +595,7 @@ fn run() -> Result<()> {
         }
         for (file, archives) in &files {
             let t = std::time::Instant::now();
-            let p = patch(&exe, &game, file, archives).with_context(|| format!("building the patch of {file}"))?;
+            let p = patch(&exe, &game, file, archives, &bases).with_context(|| format!("building the patch of {file}"))?;
             let out = tmp.join(format!("s21_{}.carpatch", file.replace(['/', '\\'], "_").trim_end_matches(".rpf")));
             std::fs::write(&out, &p)?;
             log(&mut lf, &format!("{file}: {} entries, {} bytes, {:.1} s", archives.values().map(|v| v.len()).sum::<usize>(), p.len(), t.elapsed().as_secs_f32()));
@@ -452,4 +607,138 @@ fn run() -> Result<()> {
     if cache.exists() { std::fs::remove_dir_all(&cache)?; }
     std::fs::rename(&tmp, &cache)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct VecSource(Vec<u8>);
+    impl Source for VecSource {
+        fn read_at(&self, off: u64, len: usize) -> Result<Vec<u8>> {
+            let start = usize::try_from(off)?;
+            let end = start.checked_add(len).context("range overflow")?;
+            Ok(self.0.get(start..end).context("out of range")?.to_vec())
+        }
+    }
+
+    #[test]
+    fn carpatch_v2_roundtrip_and_validation() {
+        let parts = vec![
+            (0x40u64, vec![0x40, 0x80], vec![0x11; 20], vec![0x22; 24]),
+            (0x100u64, vec![], vec![0x33; 12], vec![0x44; 12]),
+        ];
+        let raw = encode_carpatch(0x200, &parts);
+        let (arch_size, parsed) = parse_carpatch(&raw).unwrap();
+        assert_eq!(arch_size, 0x200);
+        assert_eq!(parsed, vec![
+            BasePart { offset: 0x40, old_length: 20, starts: vec![0x40, 0x80], new_bytes: vec![0x22; 24] },
+            BasePart { offset: 0x100, old_length: 12, starts: vec![], new_bytes: vec![0x44; 12] },
+        ]);
+
+        // invalid cases rejected cleanly
+        assert!(parse_carpatch(&raw[..16]).is_err());
+        let mut bad_magic = raw.clone();
+        bad_magic[0] = b'X';
+        assert!(parse_carpatch(&bad_magic).is_err());
+        let mut bad_ver = raw.clone();
+        bad_ver[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(parse_carpatch(&bad_ver).is_err());
+        let mut bad_flags = raw.clone();
+        bad_flags[12..16].copy_from_slice(&2u32.to_le_bytes());
+        assert!(parse_carpatch(&bad_flags).is_err());
+        let mut zero_parts = raw[..32].to_vec();
+        zero_parts[16..20].copy_from_slice(&0u32.to_le_bytes());
+        assert!(parse_carpatch(&zero_parts).is_err());
+        let mut trailing = raw.clone();
+        trailing.push(0);
+        assert!(parse_carpatch(&trailing).is_err());
+        assert!(parse_carpatch(&raw[..raw.len() - 1]).is_err());
+
+        // load_bases reads *.carpatch deterministically and indexes by archive_size
+        let dir = std::env::temp_dir().join(format!("s21build_test_bases_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p_b = encode_carpatch(0x200, &[(0x10, vec![0x10], vec![1; 16], vec![9; 8])]);
+        let p_a = encode_carpatch(0x400, &[(0x20, vec![0x20], vec![2; 16], vec![8; 8])]);
+        std::fs::write(dir.join("b.carpatch"), &p_b).unwrap();
+        std::fs::write(dir.join("a.carpatch"), &p_a).unwrap();
+        std::fs::write(dir.join("ignore.txt"), b"not a patch").unwrap();
+        let idx = load_bases(std::slice::from_ref(&dir)).unwrap();
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx[&0x200][0].new_bytes, vec![9; 8]);
+        assert_eq!(idx[&0x400][0].new_bytes, vec![8; 8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base_source_read_at_semantics() {
+        let mut disk_bytes = vec![0u8; 128];
+        for (i, b) in disk_bytes.iter_mut().enumerate() { *b = i as u8; }
+        let src = BaseSource {
+            disk: Arc::new(VecSource(disk_bytes.clone())),
+            parts: vec![
+                // in-place replaced entry (old_length > 16)
+                BasePart { offset: 20, old_length: 24, starts: vec![20, 36], new_bytes: vec![0xAA; 20] },
+                // added entry (old_length == 16): only swapped when read starts at `starts`
+                BasePart { offset: 60, old_length: 16, starts: vec![60], new_bytes: vec![0xBB; 12] },
+                // start_count == 0: swapped on any overlapping read
+                BasePart { offset: 90, old_length: 8, starts: vec![], new_bytes: vec![0xCC; 8] },
+            ],
+        };
+
+        // exact start + tail past new_bytes
+        assert_eq!(src.read_at(20, 24).unwrap(), [vec![0xAA; 20], vec![40, 41, 42, 43]].concat());
+        // continuation read inside replaced entry (old_length > 16, offset < at < offset + old_length)
+        assert_eq!(src.read_at(25, 10).unwrap(), vec![0xAA; 10]);
+        // read starting before offset when starts is non-empty: NOT swapped
+        assert_eq!(src.read_at(18, 10).unwrap(), &disk_bytes[18..28]);
+        // added entry (old_length == 16): exact start is swapped, interior start is NOT swapped
+        assert_eq!(src.read_at(60, 12).unwrap(), vec![0xBB; 12]);
+        assert_eq!(src.read_at(64, 8).unwrap(), &disk_bytes[64..72]);
+        // start_count == 0: overlapping read from before offset swaps the overlap
+        assert_eq!(src.read_at(88, 12).unwrap(), [vec![88, 89], vec![0xCC; 8], vec![98, 99]].concat());
+        // completely outside any part
+        assert_eq!(src.read_at(0, 10).unwrap(), &disk_bytes[0..10]);
+        assert_eq!(src.read_at(100, 16).unwrap(), &disk_bytes[100..116]);
+    }
+
+    #[test]
+    fn patch_reads_old_bytes_from_raw_disk_not_base_overlay() {
+        let mut raw_disk = vec![0u8; 0x400];
+        raw_disk[0x100..0x180].fill(0x11); // original TOC on disk
+        raw_disk[0x200..0x220].fill(0x22); // original entry on disk
+        raw_disk[0x300..0x310].fill(0x33); // unused slack on disk
+
+        let disk: Arc<dyn Source> = Arc::new(VecSource(raw_disk.clone()));
+        let base_src: Arc<dyn Source> = Arc::new(BaseSource {
+            disk: disk.clone(),
+            parts: vec![
+                BasePart { offset: 0x100, old_length: 0x80, starts: vec![0x100, 0x140], new_bytes: vec![0x77; 0x80] },
+                BasePart { offset: 0x200, old_length: 0x20, starts: vec![0x200], new_bytes: vec![0x88; 0x20] },
+                BasePart { offset: 0x280, old_length: 0x10, starts: vec![0x280], new_bytes: vec![0x66; 0x10] },
+            ],
+        });
+
+        // BaseSource sees the overlaid bytes from --base
+        assert_eq!(base_src.read_at(0x100, 0x80).unwrap(), vec![0x77; 0x80]);
+        assert_eq!(base_src.read_at(0x200, 0x20).unwrap(), vec![0x88; 0x20]);
+
+        // build_parts extracts old_bytes from raw disk, not from BaseSource
+        let placed = vec![
+            Placed { name: 1, offset: 0x100, old: 0x20, starts: vec![0x100], bytes: vec![0x99; 0x20] },
+            Placed { name: 2, offset: 0x200, old: 0, starts: vec![0x200], bytes: vec![0xAA; 0x18] },
+        ];
+        let built = build_parts(disk.as_ref(), 0x100, 0x80, vec![0x55; 0x80], placed).unwrap();
+        assert_eq!(built[0].2, vec![0x11; 0x80]); // TOC old_bytes == raw disk
+        assert_eq!(built[1].2, vec![0x22; 0x20]); // replaced entry old_bytes == raw disk
+        assert_eq!(built[2].2, vec![0x33; 0x10]); // added entry 16 old_bytes == raw disk
+
+        // Seen layered over BaseSource serves our new bytes while keeping unpatched BaseSource bytes
+        let seen = Seen { src: base_src, parts: built };
+        assert_eq!(seen.read_at(0x100, 0x80).unwrap(), vec![0x55; 0x80]);
+        assert_eq!(seen.read_at(0x200, 0x20).unwrap(), vec![0x99; 0x20]);
+        assert_eq!(seen.read_at(0x280, 0x10).unwrap(), vec![0x66; 0x10]);
+        assert_eq!(seen.read_at(0x300, 0x18).unwrap(), vec![0xAA; 0x18]);
+    }
 }
